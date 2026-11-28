@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AI 스쿼트 자세 분석</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#09111e;color:#e8eef8;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:1150px;margin:auto;padding:22px} h1{font-size:clamp(25px,4vw,38px);margin:0 0 6px} .sub{color:#a8b8ce;margin-bottom:18px}
+.layout{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(290px,1fr);gap:16px}
+.panel{background:#132137;border:1px solid #293c57;border-radius:20px;padding:16px;min-width:0}
+.stage{position:relative;overflow:hidden;background:#000;border-radius:14px;aspect-ratio:4/3;display:grid;place-items:center}
+video,canvas{position:absolute;width:100%;height:100%;object-fit:cover;inset:0} video{transform:scaleX(-1)} canvas{pointer-events:none}
+.controls{display:flex;flex-wrap:wrap;gap:9px;margin-top:12px;align-items:center}
+button{border:0;border-radius:12px;padding:12px 16px;background:#293c57;color:#e8eef8;font-weight:700;font-size:15px}
+button.primary{background:#16824e}button:disabled{opacity:.5}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.metric{background:#0e192b;border:1px solid #263952;border-radius:15px;padding:14px;min-height:95px}
+.label{font-size:13px;color:#a8b8ce}.value{font-size:30px;font-weight:800;margin-top:5px}
+.notice{background:#0e192b;border-radius:14px;padding:14px;margin-top:12px;font-weight:650;line-height:1.5}
+.small{color:#a8b8ce;font-size:13px;line-height:1.65;margin-top:12px}
+.zoom{margin-top:14px;padding:12px;background:#0e192b;border-radius:14px}.zoom input{width:100%}
+.status{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.chip{border:1px solid #334967;background:#172840;border-radius:99px;padding:8px 12px;font-size:13px}
+.history{margin-top:12px;max-height:200px;overflow:auto;padding-left:20px}
+@media(max-width:800px){main{padding:14px}.layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>AI 스쿼트 자세 분석</h1>
+<div class="sub">웹캠 · 자세 추정 · 반복 횟수 · 간단한 자세 피드백</div>
+<div class="layout">
+<section class="panel">
+<div class="stage"><video id="video" autoplay playsinline muted></video><canvas id="canvas"></canvas></div>
+<div class="controls">
+<button id="start" class="primary">카메라 시작</button><button id="stop" disabled>중지</button><button id="reset">횟수 초기화</button>
+</div>
+<div class="zoom"><label for="zoom">카메라 확대/축소: <b id="zoomText">지원 여부 확인 중</b></label><input id="zoom" type="range" min="1" max="1" step="0.1" value="1" disabled><div class="small" id="zoomHelp">카메라 시작 후 지원되는 경우 조절할 수 있습니다.</div></div>
+<div class="small">팁: 전신이 화면에 보이도록 카메라를 고정하세요. 움직임이 불편하거나 통증이 생기면 중단하세요.</div>
+</section>
+<section class="panel">
+<div class="metrics">
+<div class="metric"><div class="label">스쿼트 횟수</div><div class="value" id="count">0</div></div>
+<div class="metric"><div class="label">현재 단계</div><div class="value" id="phase">대기</div></div>
+<div class="metric"><div class="label">왼쪽 무릎 각도</div><div class="value" id="leftAngle">--°</div></div>
+<div class="metric"><div class="label">오른쪽 무릎 각도</div><div class="value" id="rightAngle">--°</div></div>
+<div class="metric"><div class="label">몸통 기울기(참고)</div><div class="value" id="torso">--°</div></div>
+<div class="metric"><div class="label">인식 신뢰도</div><div class="value" id="confidence">--%</div></div>
+</div>
+<div class="notice" id="feedback">카메라 시작 버튼을 눌러 분석을 시작하세요.</div>
+<div class="status"><span class="chip" id="modelStatus">AI 모델: 대기</span><span class="chip" id="camStatus">카메라: 대기</span></div>
+<div class="small">각도와 피드백은 영상에서 추정한 참고값이며, 개인의 신체 특성·운동 환경을 반영하지 않습니다. 안전성이나 의료적 판단을 보장하지 않습니다.</div>
+<b style="display:block;margin-top:14px">세션 기록</b><ol class="history" id="history"><li>아직 기록이 없습니다.</li></ol>
+</section></div>
+</main>
+<script type="module">
+import {PoseLandmarker, FilesetResolver, DrawingUtils} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22";
+
+const video=document.getElementById("video"), canvas=document.getElementById("canvas"), ctx=canvas.getContext("2d");
+const $=id=>document.getElementById(id);
+let landmarker=null, stream=null, running=false, raf=0, count=0, state="standing", lastDetection=0, track=null, zoomCaps=null;
+const modelUrl="https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker/float16/1/pose_landmarker.task";
+function angle(a,b,c){const v1={x:a.x-b.x,y:a.y-b.y},v2={x:c.x-b.x,y:c.y-b.y};const dot=v1.x*v2.x+v1.y*v2.y;const n=Math.hypot(v1.x,v1.y)*Math.hypot(v2.x,v2.y);if(!n)return null;return Math.acos(Math.max(-1,Math.min(1,dot/n)))*180/Math.PI}
+function visible(p){return p&&p.visibility!=null&&p.visibility>.45}
+function avg(a,b){return a==null?b:b==null?a:(a+b)/2}
+function setPhase(s){$("phase").textContent=s}
+function feedback(msg){$("feedback").textContent=msg}
+function resize(){if(!video.videoWidth)return;canvas.width=video.videoWidth;canvas.height=video.videoHeight}
+function draw(landmarks){ctx.clearRect(0,0,canvas.width,canvas.height);if(!landmarks)return;
+ const connections=PoseLandmarker.POSE_CONNECTIONS;
+ const drawing=new DrawingUtils(ctx);
+ drawing.drawConnectors(landmarks,connections,{color:"#57d98b",lineWidth:4});
+ drawing.drawLandmarks(landmarks,{color:"#f5cf58",lineWidth:2,radius:4});
+}
+function analyze(lm){
+ const leftHip=lm[23],leftKnee=lm[25],leftAnkle=lm[27],rightHip=lm[24],rightKnee=lm[26],rightAnkle=lm[28];
+ const left= [leftHip,leftKnee,leftAnkle].every(visible)?angle(leftHip,leftKnee,leftAnkle):null;
+ const right=[rightHip,rightKnee,rightAnkle].every(visible)?angle(rightHip,rightKnee,rightAnkle):null;
+ $("leftAngle").textContent=left==null?"--°":Math.round(left)+"°";
+ $("rightAngle").textContent=right==null?"--°":Math.round(right)+"°";
+ const shoulder=lm[11],hip=lm[23];
+ let torso=null;if(visible(shoulder)&&visible(hip)){const dx=shoulder.x-hip.x,dy=shoulder.y-hip.y;torso=Math.atan2(Math.abs(dx),Math.abs(dy))*180/Math.PI;}
+ $("torso").textContent=torso==null?"--°":Math.round(torso)+"°";
+ const vis=[leftHip,leftKnee,leftAnkle,rightHip,rightKnee,rightAnkle].map(p=>p?.visibility||0);
+ const conf=Math.round(vis.reduce((a,b)=>a+b,0)/vis.length*100);$("confidence").textContent=conf+"%";
+ const knee=avg(left,right);
+ if(conf<50||knee==null){setPhase("인식 중");feedback("무릎과 발목이 화면에 보이도록 위치를 조정하세요.");return}
+ if(knee<105){if(state!=="bottom"){state="bottom";setPhase("하강/최저점");feedback("천천히 움직이고 편안한 범위에서 자세를 유지하세요.");}}
+ else if(knee>155){if(state==="bottom"){count++;$("count").textContent=count;state="standing";setPhase("상승 완료");feedback("1회 기록됨. 다음 반복 전 잠시 호흡을 정리하세요.");addHistory(count,knee);}else{state="standing";setPhase("서 있는 상태");feedback("준비 상태입니다. 편안한 속도로 진행하세요.");}}
+ else {setPhase(knee<140?"하강":"상승");feedback("움직임을 인식 중입니다. 통증이 있으면 중단하세요.");}
+}
+function addHistory(n,a){const list=$("history");if(list.children.length===1&&list.children[0].textContent.includes("아직"))list.innerHTML="";const li=document.createElement("li");li.textContent=`${n}회 기록 · 추정 무릎각도 ${Math.round(a)}°`;list.prepend(li);}
+async function loop(){if(!running)return;raf=requestAnimationFrame(loop);if(video.readyState<2||!landmarker)return;const now=performance.now();if(now-lastDetection<70)return;lastDetection=now;try{const result=landmarker.detectForVideo(video,now);const lm=result.landmarks?.[0];draw(lm);if(lm)analyze(lm);else{feedback("전신이 화면에 들어오도록 위치를 조정하세요.");setPhase("인식 중");}}catch(e){console.warn(e);}}
+async function start(){
+ $("start").disabled=true;feedback("AI 모델 로딩 중…");$("modelStatus").textContent="AI 모델: 로딩 중";
+ try{
+  const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm");
+  landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:modelUrl,delegate:"GPU"},runningMode:"VIDEO",numPoses:1,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,minTrackingConfidence:.5});
+ }catch(e){try{const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm");landmarker=await PoseLandmarker.createFromOptions(vision,{baseOptions:{modelAssetPath:modelUrl,delegate:"CPU"},runningMode:"VIDEO",numPoses:1,minPoseDetectionConfidence:.5,minPosePresenceConfidence:.5,minTrackingConfidence:.5});}catch(err){console.error(err);feedback("AI 모델을 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.");$("modelStatus").textContent="AI 모델: 오류";$("start").disabled=false;return;}}
+ $("modelStatus").textContent="AI 모델: 준비됨";
+ try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1280},height:{ideal:720}},audio:false});}
+ catch(e){try{stream=await navigator.mediaDevices.getUserMedia({video:true,audio:false});}catch(err){feedback("카메라 접근 권한을 확인하세요. Safari 설정에서 카메라 허용이 필요합니다.");$("camStatus").textContent="카메라: 오류";$("start").disabled=false;return;}}
+ video.srcObject=stream;await video.play();resize();track=stream.getVideoTracks()[0];$("camStatus").textContent="카메라: 실행 중";running=true;$("stop").disabled=false;$("start").disabled=true;setupZoom();loop();
+}
+function setupZoom(){zoomCaps=track?.getCapabilities?.();const z=$("zoom");if(zoomCaps&&zoomCaps.zoom){z.min=zoomCaps.zoom.min;z.max=zoomCaps.zoom.max;z.step=zoomCaps.zoom.step||.1;z.value=zoomCaps.zoom.min;z.disabled=false;$("zoomText").textContent=z.value+"x";$("zoomHelp").textContent="기기 카메라가 지원하는 확대/축소를 조절합니다.";z.oninput=async()=>{try{await track.applyConstraints({advanced:[{zoom:Number(z.value)}]});$("zoomText").textContent=Number(z.value).toFixed(1)+"x";}catch(e){$("zoomHelp").textContent="현재 카메라에서 확대 조절이 제한됩니다.";}};}else{z.disabled=true;$("zoomText").textContent="미지원";$("zoomHelp").textContent="이 카메라에서는 영상 확대 제어가 지원되지 않습니다. 카메라 위치를 조정해 주세요.";}}
+function stop(){running=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;ctx.clearRect(0,0,canvas.width,canvas.height);$("stop").disabled=true;$("start").disabled=false;$("camStatus").textContent="카메라: 중지";setPhase("대기");feedback("카메라가 중지되었습니다.");}
+$("start").onclick=start;$("stop").onclick=stop;$("reset").onclick=()=>{count=0;state="standing";$("count").textContent="0";$("history").innerHTML="<li>아직 기록이 없습니다.</li>";setPhase(running?"서 있는 상태":"대기");feedback("횟수와 기록이 초기화되었습니다.");};
+window.addEventListener("resize",resize);
+</script>
+</body>
+</html>
